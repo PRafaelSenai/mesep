@@ -120,6 +120,11 @@ export default function Viewer({
   const [nome, setNome] = useState("");
   const [cargo, setCargo] = useState("");
   const [motivo, setMotivo] = useState("");
+  const [reenviando, setReenviando] = useState(false);
+  const [dataAprovacao, setDataAprovacao] = useState(() => {
+    const hoje = new Date();
+    return hoje.toLocaleDateString("pt-BR", { day: "2-digit", month: "2-digit", year: "numeric" });
+  });
 
   const load = async () => {
     const { data, error } = await supabase.from("planos_ensino").select("*").eq("id", planoId).single();
@@ -129,11 +134,16 @@ export default function Viewer({
     setIsPdf(pdfName);
     const { data: signed, error: sErr } = await supabase.storage
       .from(PLANOS_BUCKET)
-      .createSignedUrl(data.storage_path, 3600);
+      .createSignedUrl(data.storage_path, 86400); // 24h
     if (sErr) return toast.error(sErr.message);
-    // Baixa e cria blob URL para evitar bloqueio do Chrome em iframe cross-origin
     try {
       const res = await fetch(signed.signedUrl);
+      if (!res.ok) {
+        // Arquivo não encontrado no storage — limpa URL para mostrar mensagem amigável
+        setFileUrl(null);
+        toast.error("Arquivo não encontrado no storage. Tente reenviar o PDF.");
+        return;
+      }
       const blob = await res.blob();
       const blobUrl = URL.createObjectURL(
         new Blob([blob], { type: pdfName ? "application/pdf" : blob.type })
@@ -158,22 +168,29 @@ export default function Viewer({
   const aprovar = async () => {
     if (!plano || !fileUrl) return;
     if (!nome.trim() || !cargo.trim()) return toast.error("Informe nome e cargo");
+    if (!dataAprovacao.trim()) return toast.error("Informe a data de aprovação");
     if (!isPdf) return toast.error("O arquivo precisa ser PDF para receber o carimbo.");
     setBusy(true);
     try {
       const res = await fetch(fileUrl);
       const buf = await res.arrayBuffer();
       const hash = await sha256Hex(buf);
-      const data = new Date().toLocaleString("pt-BR", { dateStyle: "short", timeStyle: "short" });
-      const stamped = await stampPdf(buf, { nome, cargo, data, hashShort: hash.slice(0, 12) });
-      const stampedPath = plano.storage_path.replace(/\.pdf$/i, "") + "-aprovado.pdf";
+      const stamped = await stampPdf(buf, { nome, cargo, data: dataAprovacao.trim(), hashShort: hash.slice(0, 12) });
+      const stampedBlob = new Blob([stamped as BlobPart], { type: "application/pdf" });
+      if (stampedBlob.size < 100) throw new Error("Falha ao gerar o PDF carimbado. Tente novamente.");
+      const stampedPath = plano.storage_path.replace(/(-aprovado|-devolvido)?\.pdf$/i, "") + "-aprovado.pdf";
       const { error: upErr } = await supabase.storage
         .from(PLANOS_BUCKET)
-        .upload(stampedPath, new Blob([stamped as BlobPart], { type: "application/pdf" }), {
+        .upload(stampedPath, stampedBlob, {
           contentType: "application/pdf",
           upsert: true,
         });
-      if (upErr) throw upErr;
+      if (upErr) throw new Error(`Erro no upload: ${upErr.message}`);
+      // Verifica se o arquivo realmente existe antes de atualizar o banco
+      const { data: check } = await supabase.storage
+        .from(PLANOS_BUCKET)
+        .createSignedUrl(stampedPath, 60);
+      if (!check?.signedUrl) throw new Error("Upload concluído mas arquivo não encontrado. Tente novamente.");
       const { error: updErr } = await supabase
         .from("planos_ensino")
         .update({
@@ -225,6 +242,49 @@ export default function Viewer({
       toast.error(e.message ?? "Erro ao devolver");
     } finally {
       setBusy(false);
+    }
+  };
+
+  const reenviar = async (file: File) => {
+    if (!plano) return;
+    if (!/\.pdf$/i.test(file.name)) return toast.error("Envie apenas arquivos PDF.");
+    setReenviando(true);
+    try {
+      // Remove arquivos antigos (original e variantes carimbadas)
+      const base = plano.storage_path.replace(/(-devolvido|-aprovado)?\.pdf$/i, "");
+      await supabase.storage.from(PLANOS_BUCKET).remove([
+        plano.storage_path,
+        `${base}-aprovado.pdf`,
+        `${base}-devolvido.pdf`,
+      ]);
+      // Faz upload do arquivo corrigido
+      const newPath = `${session.user.id}/${Date.now()}-${Math.random().toString(36).slice(2, 8)}.pdf`;
+      const { error: upErr } = await supabase.storage.from(PLANOS_BUCKET).upload(newPath, file, {
+        contentType: "application/pdf",
+        upsert: true,
+      });
+      if (upErr) throw upErr;
+      // Atualiza o registro: novo caminho, status pendente, limpa devolução
+      const { error: updErr } = await supabase
+        .from("planos_ensino")
+        .update({
+          storage_path: newPath,
+          nome_arquivo: file.name,
+          status: "pendente",
+          motivo_devolucao: null,
+          hash_sha256: null,
+          aprovador_nome: null,
+          aprovador_cargo: null,
+          aprovado_em: null,
+        })
+        .eq("id", plano.id);
+      if (updErr) throw updErr;
+      toast.success("Arquivo corrigido enviado! Status voltou para Pendente.");
+      load();
+    } catch (e: any) {
+      toast.error(e.message ?? "Erro ao reenviar arquivo");
+    } finally {
+      setReenviando(false);
     }
   };
 
@@ -312,8 +372,17 @@ export default function Viewer({
                   value={cargo}
                   onChange={(e) => setCargo(e.target.value)}
                 />
+                <div>
+                  <label className="block text-xs text-gray-500 mb-1 font-medium">Data que aparecerá no carimbo</label>
+                  <input
+                    className="w-full border border-gray-300 rounded px-3 py-2 text-sm"
+                    placeholder="DD/MM/AAAA"
+                    value={dataAprovacao}
+                    onChange={(e) => setDataAprovacao(e.target.value)}
+                  />
+                </div>
                 <button
-                  disabled={busy || !isPdf || !nome.trim() || !cargo.trim()}
+                  disabled={busy || !isPdf || !nome.trim() || !cargo.trim() || !dataAprovacao.trim()}
                   onClick={aprovar}
                   className="w-full bg-[#004990] hover:bg-[#003a73] text-white font-semibold py-2 rounded disabled:opacity-60 disabled:cursor-not-allowed"
                   title={!isPdf ? "Disponível apenas para PDF" : ""}
@@ -341,6 +410,27 @@ export default function Viewer({
                 >
                   {busy ? "Processando…" : "Devolver e carimbar"}
                 </button>
+              </div>
+            )}
+
+            {plano.status === "devolvido" && (
+              <div className="bg-orange-50 border border-orange-200 rounded-lg p-5 space-y-3">
+                <h3 className="font-bold text-orange-700">📤 Reenviar arquivo corrigido</h3>
+                <p className="text-xs text-orange-600">
+                  Envie a versão corrigida do PDF. O status voltará para <strong>Pendente</strong> e o motivo de devolução será removido.
+                </p>
+                <label className="block cursor-pointer">
+                  <span className="w-full inline-block text-center bg-orange-500 hover:bg-orange-600 text-white font-semibold py-2 rounded transition-colors">
+                    {reenviando ? "Enviando…" : "Selecionar PDF corrigido"}
+                  </span>
+                  <input
+                    hidden
+                    type="file"
+                    accept="application/pdf,.pdf"
+                    disabled={reenviando}
+                    onChange={(e) => e.target.files?.[0] && reenviar(e.target.files[0])}
+                  />
+                </label>
               </div>
             )}
           </aside>
