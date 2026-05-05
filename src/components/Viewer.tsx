@@ -175,7 +175,38 @@ export default function Viewer({
       const res = await fetch(fileUrl);
       const buf = await res.arrayBuffer();
       const hash = await sha256Hex(buf);
-      const stamped = await stampPdf(buf, { nome, cargo, data: dataAprovacao.trim(), hashShort: hash.slice(0, 12) });
+
+      // Extrai posições dos campos "DD/MM" na tabela do PDF para preenchê-los com a data real
+      const datePositions: Array<{ pageIndex: number; x: number; y: number; width: number }> = [];
+      try {
+        const scanTask = pdfjsLib.getDocument({ data: buf.slice(0) });
+        const scanPdf = await scanTask.promise;
+        for (let pageNum = 1; pageNum <= scanPdf.numPages; pageNum++) {
+          const page = await scanPdf.getPage(pageNum);
+          const textContent = await page.getTextContent();
+          for (const item of textContent.items) {
+            if ("str" in item && /DD\/MM/i.test(item.str)) {
+              datePositions.push({
+                pageIndex: pageNum - 1,
+                x: item.transform[4],
+                y: item.transform[5],
+                width: (item as any).width ?? 60,
+              });
+            }
+          }
+        }
+        scanTask.destroy?.();
+      } catch {
+        // Se a extração falhar, o carimbo de rodapé ainda funciona normalmente
+      }
+
+      const stamped = await stampPdf(buf, {
+        nome,
+        cargo,
+        data: dataAprovacao.trim(),
+        hashShort: hash.slice(0, 12),
+        datePositions,
+      });
       const stampedBlob = new Blob([stamped as BlobPart], { type: "application/pdf" });
       if (stampedBlob.size < 100) throw new Error("Falha ao gerar o PDF carimbado. Tente novamente.");
       const stampedPath = plano.storage_path.replace(/(-aprovado|-devolvido)?\.pdf$/i, "") + "-aprovado.pdf";
